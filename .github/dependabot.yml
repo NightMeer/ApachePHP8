@@ -1,7 +1,11 @@
 # Hält die im Workflow verwendeten Actions (checkout, docker/...) aktuell.
+# Alle Updates kommen gebündelt in EINEM Pull Request.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
