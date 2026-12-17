@@ -1,0 +1,7 @@
+# Hält die im Workflow verwendeten Actions (checkout, docker/...) aktuell.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

@@ -1,0 +1,187 @@
+name: Build & Publish
+
+on:
+  # Änderungen am Image selbst -> alles neu bauen
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - startup.sh
+      - .github/workflows/build.yml
+  # Täglich prüfen, ob es neue PHP-Versionen oder ein neues Basis-Image gibt
+  schedule:
+    - cron: '17 3 * * *'
+  # Manuell über den "Run workflow"-Knopf
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Alle Versionen neu bauen, auch wenn sich upstream nichts geändert hat'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/nightmeer/apachephp8
+  PLATFORMS: linux/amd64,linux/arm64,linux/arm/v7
+  # Ältere PHP-Zweige ignorieren (z. B. '8.4' -> nur 8.4 und neuer)
+  MIN_PHP: '8.2'
+
+concurrency:
+  group: build-and-publish
+  cancel-in-progress: false
+
+jobs:
+  versions:
+    name: Aktuelle PHP-Versionen ermitteln
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.v.outputs.matrix }}
+    steps:
+      - id: v
+        run: |
+          # 1) Welche PHP-Zweige werden offiziell noch gebaut?
+          #    versions.json ist die Quelle der offiziellen php-Images; EOL-Zweige fliegen dort raus.
+          curl -fsSL https://raw.githubusercontent.com/docker-library/php/master/versions.json -o versions.json
+          minors=$(jq -r --arg min "$MIN_PHP" '
+            def num: split(".") | map(tonumber);
+            to_entries[]
+            | select(.key | test("^[0-9]+\\.[0-9]+$"))            # keine -rc Einträge
+            | select(.value.version != null)
+            | select(any(.value.variants[]?; endswith("/apache")))
+            | select((.key | num) >= ($min | num))
+            | .key' versions.json)
+
+          # 2) Was ist davon WIRKLICH auf Docker Hub veröffentlicht?
+          #    versions.json ist oft ein paar Stunden/Tage weiter als die fertigen Images,
+          #    daher Version + Digest direkt aus dem Image php:X.Y-apache lesen.
+          inspect() {  # mit Wiederholung, falls Docker Hub kurz zickt (z. B. Rate-Limit)
+            for i in 1 2 3 4 5; do
+              if out=$(docker buildx imagetools inspect "$1" --format '{{json .}}' 2>err.txt); then
+                echo "$out"; return 0
+              fi
+              grep -qi 'not found' err.txt && return 2
+              echo "Versuch $i fehlgeschlagen: $(head -1 err.txt)" >&2
+              sleep $((i * 15))
+            done
+            cat err.txt >&2; return 1
+          }
+
+          echo '[]' > found.json
+          for minor in $minors; do
+            base="docker.io/library/php:${minor}-apache"
+            rc=0; info=$(inspect "$base") || rc=$?
+            if [ "$rc" = 2 ]; then
+              echo "::warning::$base gibt es (noch) nicht - übersprungen"
+              continue
+            elif [ "$rc" != 0 ]; then
+              echo "::error::$base konnte nicht abgefragt werden"; exit 1
+            fi
+            digest=$(echo "$info" | jq -er '.manifest.digest')
+            version=$(echo "$info" | jq -er '.image."linux/amd64".config.Env[] | select(startswith("PHP_VERSION=")) | sub("^PHP_VERSION="; "")')
+            echo "$minor -> $version ($digest)"
+            jq --arg minor "$minor" --arg version "$version" --arg digest "$digest" \
+              '. + [{minor: $minor, version: $version, major: ($minor | split(".")[0]), digest: $digest}]' \
+              found.json > tmp.json && mv tmp.json found.json
+          done
+
+          # 3) Matrix bauen und festlegen, wer "latest" bzw. den Major-Tag ("8") bekommt
+          matrix=$(jq -c '
+            def num: split(".") | map(tonumber);
+            sort_by(.minor | num)
+            | (last.minor) as $latest
+            | (group_by(.major) | map(max_by(.minor | num).minor)) as $tops
+            | map(. + { latest: (.minor == $latest), major_top: (.minor as $m | $tops | index($m) != null) })
+            | { include: . }
+          ' found.json)
+
+          echo "Gefundene Versionen:"
+          echo "$matrix" | jq .
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: PHP ${{ matrix.version }}
+    needs: versions
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.versions.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prüfen, ob ein Build nötig ist
+        id: check
+        env:
+          VERSION: ${{ matrix.version }}
+          upstream: ${{ matrix.digest }}
+          FORCE: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.force) }}
+        run: |
+          # Basis-Digest, mit dem unser Image zuletzt gebaut wurde (leer, wenn es den Tag noch nicht gibt)
+          current=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Image}}' 2>/dev/null \
+            | jq -r '."linux/amd64".config.Labels["org.opencontainers.image.base.digest"] // empty' || true)
+
+          echo "Upstream:  $upstream"
+          echo "Unser Bau: ${current:-<nicht vorhanden>}"
+
+          if [ "$FORCE" = "true" ]; then
+            echo "Build erzwungen ($GITHUB_EVENT_NAME)"
+            build=true
+          elif [ "$upstream" != "$current" ]; then
+            echo "Neue Version oder neues Basis-Image -> bauen"
+            build=true
+          else
+            echo "Schon aktuell -> nichts zu tun"
+            build=false
+          fi
+
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+      - name: Tags festlegen
+        if: steps.check.outputs.build == 'true'
+        id: tags
+        run: |
+          tags="${IMAGE}:${{ matrix.version }},${IMAGE}:${{ matrix.minor }}"
+          if [ "${{ matrix.major_top }}" = "true" ]; then tags="$tags,${IMAGE}:${{ matrix.major }}"; fi
+          if [ "${{ matrix.latest }}" = "true" ];    then tags="$tags,${IMAGE}:latest"; fi
+          echo "$tags" | tr ',' '\n'
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
+      - name: Bauen & pushen
+        if: steps.check.outputs.build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          pull: true
+          no-cache: true
+          provenance: false
+          build-args: |
+            BASE_IMAGE=docker.io/library/php:${{ matrix.minor }}-apache@${{ matrix.digest }}
+            BASE_DIGEST=${{ matrix.digest }}
+            PHP_VERSION=${{ matrix.version }}
+          tags: ${{ steps.tags.outputs.tags }}
+
+  # GitHub schaltet zeitgesteuerte Workflows ab, wenn 60 Tage nichts im Repo passiert.
+  # Dieser Schritt schaltet ihn bei jedem Lauf wieder "aktiv", damit das nie passiert.
+  keepalive:
+    name: Zeitplan aktiv halten
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/build.yml/enable"

@@ -1,5 +1,27 @@
 PHP8 Apache Docker
 
+## Tags
+
+Die Images werden automatisch per GitHub Actions gebaut. Jeden Tag wird geprüft, ob es eine neue
+PHP-Version oder ein aktualisiertes offizielles `php`-Image gibt; nur dann wird neu gebaut.
+
+| Tag | Bedeutung |
+|---|---|
+| `latest` | neueste PHP-Version |
+| `8` | neueste PHP-8.x-Version |
+| `8.5`, `8.4`, ... | neueste Patch-Version dieses Zweigs (empfohlen, wenn du bei einem Zweig bleiben willst) |
+| `8.5.14`, ... | genau diese Version |
+
+Gebaut werden alle PHP-Zweige, die das offizielle `php`-Image noch unterstützt
+(Untergrenze: `MIN_PHP` in `.github/workflows/build.yml`), jeweils für `linux/amd64`, `linux/arm64` und `linux/arm/v7`.
+
+Manuell neu bauen: Actions → **Build & Publish** → **Run workflow**.
+
+Lokal bauen:
+```
+docker buildx build --pull --no-cache --build-arg PHP_VERSION=8.5 -t apachephp8:8.5 .
+```
+
 docker-compose.yml
 ```
 services:
